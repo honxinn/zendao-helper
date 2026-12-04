@@ -8,7 +8,7 @@
 // @grant       GM_setClipboard
 // @grant       unsafeWindow
 // @run-at      document-start
-// @version     2.1.9
+// @version     2.1.10
 // @author      LHQ & CHH & ZCX && zagger
 // @license     GPLv3
 // @description 禅道助手: 工时统计(工时提醒/每日工时计算)、Bug管理(留存时间标记/一键复制/新标签页打开)、工作流优化(强制工时填写/解决方案提示)
@@ -106,6 +106,19 @@
           setTimeout(() => element.css('background-color', 'white'), 300);
       }
 
+      let workHoursOverlayEligible = false;
+      const workHoursControls = createWorkHoursControls(localStorage, window, applyWorkHoursState);
+      $(document).on('change.zmWorkHours', '.zm-work-hours-control', function () {
+          const action = this.value;
+          this.value = '';
+          try {
+              workHoursControls.setMode(action);
+          } catch (err) {
+              console.warn('(zm) 无法保存工时强提醒设置', err);
+              alert('无法保存工时强提醒设置，请检查浏览器的站点数据权限。');
+          }
+      });
+
       // 设置通用的点击事件监听器
       setBodyClickListener();
       // 根据当前路径进行不同的处理
@@ -122,14 +135,17 @@
       switch (path) {
           case '/effort-calendar.html':
               handleEffortCalendar(colors);
+              setupLeftMenu(false);
               break;
           case '/my-work-bug.html':
               handleMyWorkBug(colors);
+              setupLeftMenu(false);
               break;
           default:
               handleDefaultPath(path);
               break;
       }
+      workHoursControls.sync();
 
       // 初始化函数
       async function initialize() {
@@ -811,10 +827,9 @@
           } else if (/effort-batchCreate-\d+\.html/.test(path)) {
             setupBatchEffortPage()
           } else if (!(/misc-checkUpdate|user-login|file-read|execution-task|my-work-task|effort-calendar|my-work-bug|effort-view|task-batchCreate|task-create|task-edit|task-view|task-cancel|user-deny-message-ajaxgetmessage|my-effort-all|effort-edit|effort-view|bug-view|effort-createForObject-bug|task-start|task-finish|task-recordEstimate|task-close|qa|task-activate|task-assignTo/.test(path))) {
-            setupWorkHoursOverlay()
+            workHoursOverlayEligible = true;
           }
-          setupLeftMenu()
-          // 全局工时强提醒（除特定页面外）
+          setupLeftMenu();
       }
 
       // 设置my页面工时提醒
@@ -916,9 +931,89 @@
         }
       }
 
+      function createWorkHoursControls(storage, target, onChange) {
+        const key = 'zm-work-hours-suppression';
+        const durations = new Map([['30m', 30], ['1h', 60], ['6h', 360]]);
+        let lastState;
+        let expiryTimer;
+
+        // null 表示启用，off 表示永久关闭，数字为暂停截止时间（毫秒）。
+        function getState() {
+          const value = storage.getItem(key);
+          if (value === 'off') return 'off';
+          const until = Number(value);
+          return Number.isSafeInteger(until) && until > Date.now() ? until : null;
+        }
+
+        function sync() {
+          const state = getState();
+          clearTimeout(expiryTimer);
+          if (typeof state === 'number') {
+            expiryTimer = setTimeout(sync, Math.min(state - Date.now(), 2_147_483_647));
+          }
+          if (lastState !== state) {
+            lastState = state;
+            onChange(state);
+          }
+        }
+
+        function setMode(action) {
+          if (action === 'resume') {
+            storage.removeItem(key);
+          } else if (action === 'off') {
+            storage.setItem(key, 'off');
+          } else if (action === 'today') {
+            const midnight = new Date();
+            midnight.setHours(24, 0, 0, 0);
+            storage.setItem(key, String(midnight.getTime()));
+          } else if (durations.has(action)) {
+            storage.setItem(key, String(Date.now() + durations.get(action) * 60_000));
+          } else {
+            return;
+          }
+          // storage 事件只通知其他文档；当前页面直接应用。
+          sync();
+        }
+
+        target.addEventListener('storage', event => {
+          if (event.storageArea === storage && (event.key === key || event.key === null)) sync();
+        });
+        target.addEventListener('focus', sync);
+        target.addEventListener('pageshow', sync);
+        return { getState, setMode, sync };
+      }
+
+      function workHoursStatusText(state) {
+        if (state === 'off') return '工时强提醒设置：已关闭';
+        if (state !== null) return '工时强提醒设置：暂停至 ' + new Date(state).toLocaleString();
+        return '工时强提醒设置：已启用';
+      }
+
+      function workHoursControlMarkup() {
+        return `<select class="zm-work-hours-control form-control input-sm" aria-label="工时强提醒设置" title="同时控制全屏工时提醒及 Bug 强制工时检查" style="width: auto; max-width: 100%; margin: 0;">
+          <option value="" disabled selected>${workHoursStatusText(workHoursControls.getState())}</option>
+          <option value="30m">暂停 30 分钟</option>
+          <option value="1h">暂停 1 小时</option>
+          <option value="6h">暂停 6 小时</option>
+          <option value="today">暂停今日</option>
+          <option value="off">永久关闭</option>
+          <option value="resume">重新启用</option>
+        </select>`;
+      }
+
+      function applyWorkHoursState(state) {
+        $('.zm-work-hours-control option[value=""]').text(workHoursStatusText(state));
+        if (state !== null) {
+          $('.zm-work-hours-overlay, .zm-leave-modal-overlay, .zm-tips-modal-overlay').remove();
+        } else if (workHoursOverlayEligible) {
+          setupWorkHoursOverlay();
+        }
+      }
+
       // 全屏强提醒遮罩
       async function setupWorkHoursOverlay() {
         try {
+          if (workHoursControls.getState() !== null) return;
           // 技术实验室不用强制填写工时
           const userName = localStorage.getItem('zm-username');
           const usernameList = ['曾丽星', '刘池', '张垚', '唐金丽', '孙俊', '羿中引', '阮泽林', '马佳伟', '刘海军', '郭可奇', '艾相葵', '陈小虎', '吴悠', '周姚']
@@ -949,9 +1044,11 @@
 
           // 延迟执行，确保 dataStrategies 已初始化
           await new Promise(resolve => setTimeout(resolve, 100));
-          
-          // 获取本周工时数据
+          if (workHoursControls.getState() !== null) return;
+
+          // 请求期间也可能在另一个页面暂停或关闭。
           const weeklyData = await dataStrategies.fetch('weeklyWorkHours');
+          if (workHoursControls.getState() !== null || $('.zm-work-hours-overlay').length > 0) return;
           
           // 获取已标记的请假日期
           const leaveDates = JSON.parse(localStorage.getItem('zm-leave-dates') || '[]');
@@ -1010,23 +1107,26 @@
                           [收起通知]
                         </button>
                       </div>
-                      <button class="zm-close-overlay" style="
-                        background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-                        border: none;
-                        border-radius: 4px;
-                        padding: 6px 16px;
-                        cursor: pointer;
-                        font-size: 13px;
-                        color: white;
-                        font-weight: bold;
-                        box-shadow: 0 2px 8px rgba(102, 126, 234, 0.4);
-                        transition: all 0.3s;
-                      " 
-                      onmouseover="this.style.transform='scale(1.05)';this.style.boxShadow='0 4px 12px rgba(102, 126, 234, 0.5)'" 
-                      onmouseout="this.style.transform='scale(1)';this.style.boxShadow='0 2px 8px rgba(102, 126, 234, 0.4)'"
-                      title="填完后点这里">
-                        <i class="icon icon-refresh"></i> 刷新检查
-                      </button>
+                      <div style="display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px;">
+                        ${workHoursControlMarkup()}
+                        <button class="zm-close-overlay" style="
+                          background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+                          border: none;
+                          border-radius: 4px;
+                          padding: 6px 16px;
+                          cursor: pointer;
+                          font-size: 13px;
+                          color: white;
+                          font-weight: bold;
+                          box-shadow: 0 2px 8px rgba(102, 126, 234, 0.4);
+                          transition: all 0.3s;
+                        "
+                        onmouseover="this.style.transform='scale(1.05)';this.style.boxShadow='0 4px 12px rgba(102, 126, 234, 0.5)'"
+                        onmouseout="this.style.transform='scale(1)';this.style.boxShadow='0 2px 8px rgba(102, 126, 234, 0.4)'"
+                        title="填完后点这里">
+                          <i class="icon icon-refresh"></i> 刷新检查
+                        </button>
+                      </div>
                     </div>
                     
                     <!-- 提醒文字 -->
@@ -1573,7 +1673,8 @@
                 </div>
                 
                 <!-- 按钮 -->
-                <div style="text-align: center;">
+                <div style="display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 8px;">
+                  ${workHoursControlMarkup()}
                   <button class="zm-tips-confirm" style="
                     background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
                     border: none;
@@ -1627,8 +1728,17 @@
         });
       }
 
-      async function setupLeftMenu() {
-        const element = await waitForContentInContainer('body', '#menuMainNav')
+      async function setupLeftMenu(addShortcuts = true) {
+        const element = document.querySelector('#menuMainNav') ||
+          await waitForContentInContainer('body', '#menuMainNav').catch(() => null);
+        if (!element) return;
+        const $menu = $(element);
+        const $control = $(`<li class="zm-work-hours-menu" style="padding: 4px 8px;">${workHoursControlMarkup()}</li>`);
+        $menu.append($control);
+        if (!addShortcuts) return;
+
+        const $divider = $menu.find('.divider').first();
+
         const myBug = $('<li><a href="/my-work-bug.html" class="show-in-app"><i class="icon icon-bug"></i><span class="text num">我的Bug</span></a></li>');
         const myTask = $('<li><a href="/my-work-task.html" class="show-in-app"><i class="icon icon-list-alt"></i><span class="text num">我的任务</span></a></li>');
         const zenGuard = $('<li><a class="show-in-app"><i class="icon icon-magic"></i><span class="text num">禅道卫士</span></a></li>');
@@ -1643,7 +1753,7 @@
             window.open('http://172.21.15.106:8090/')
         })
 
-        $('#menuMainNav .divider').before(myBug, myTask, zenGuard);
+        $divider.before(myBug, myTask, zenGuard);
     }
 
       // PostMessage listener: 接收 iframe 中的刷新请求并由父页面执行刷新
@@ -2196,16 +2306,7 @@
                   item.replacedLink.on('click.zmBugDock', function (e) {
                       e.preventDefault();
                       e.stopImmediatePropagation();
-                    try {
-                      const { needEffort } = parseBugPage() || {};
-                      if (needEffort && item.key !== 'effort') {
-                        // 如果需要先填写日志，切换到日志面板
-                        showInlinePanel('effort');
-                        console.info('(zm) 检测到未填写日志，已切换到 日志 面板');
-                        return;
-                      }
-                    } catch (err) {}
-                    toggleInlinePanel(item.key);
+                      handleBugQuickAction(item.key, showInlinePanel, toggleInlinePanel);
                   });
               });
 
@@ -2256,13 +2357,26 @@
           }).attr('title', '点击需求提交信息').css({cursor: 'pointer'});
       }
 
-      // 强制填写工时
+      // 强制填写工时：原生按钮和快捷面板都在操作时读取最新状态。
+      function shouldEnforceBugEffort() {
+          return workHoursControls.getState() === null && !!parseBugPage()?.needEffort;
+      }
+
+      function handleBugQuickAction(key, showInlinePanel, toggleInlinePanel) {
+          try {
+              if (key !== 'effort' && shouldEnforceBugEffort()) {
+                  showInlinePanel('effort');
+                  console.info('(zm) 检测到未填写日志，已切换到 日志 面板');
+                  return;
+              }
+          } catch (err) {}
+          toggleInlinePanel(key);
+      }
+
       function enforceEffortLogging() {
           $('a').has('.icon-bug-resolve, .icon-bug-assignTo').each((_, e) => {
-              e.addEventListener('click', async function (e) {
-                  const targetEle = e.target;
-                  const { needEffort } = parseBugPage();
-                  if (needEffort) {
+              e.addEventListener('click', function (e) {
+                  if (shouldEnforceBugEffort()) {
                       e.stopPropagation();
                       e.preventDefault();
                       $('a.effort').get(0).click();
